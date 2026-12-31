@@ -1,0 +1,16 @@
+# Build artifacts
+*.o
+*.d
+*.exe
+*.dll
+
+# Local exports & temp
+exports/*.asm
+exports/*.sid
+exports/*.prg
+_tmp*
+_*.cpp
+_*.txt
+
+# External reference folder (not part of SharpTracker)
+TDT_Studio_GH_2026-12-28/
