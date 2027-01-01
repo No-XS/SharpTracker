@@ -300,6 +300,11 @@ void Player::trigger_note(int c, uint8_t note, uint8_t instr_num) {
     ch.pulse_time = 0;
 
     if (ins.ptr[FTBL]) {
+        // Optional TDT-style per-instrument filter ownership (toggle in Shift+F10)
+        if (flt_per_instr_) {
+            flt_owner_ = static_cast<uint8_t>(c);
+            flt_ctrl_ = static_cast<uint8_t>((flt_ctrl_ & 0xF0) | (1u << c));
+        }
         flt_ptr_ = ins.ptr[FTBL];
         flt_time_ = 0;
     }
@@ -313,12 +318,13 @@ void Player::trigger_note(int c, uint8_t note, uint8_t instr_num) {
         shadow_.regs[c * 7 + 5] = ins.ad;
         shadow_.regs[c * 7 + 6] = ins.sr;
     } else if (hrm == HR_TAKI) {
-        // Taki / Natural Beat double-snap: tick 0 = drain ($08 + 00/00), tick 1 = crisp $41 spike
-        ch.hr_timer = std::max<uint8_t>(2, ins.smart.hr_ticks);
-        ch.just_triggered = true;
-        shadow_.regs[c * 7 + 5] = 0x00;
-        shadow_.regs[c * 7 + 6] = 0x00;
-        shadow_.regs[c * 7 + 4] = 0x08;
+        // Pre-note lookahead HR_TAKI already ran the 2-step drain ($08 + 00/00) -> spike ($40 + 0F/00)
+        // in the 2 ticks BEFORE this note, so fire immediately with 0 ms latency!
+        ch.hr_timer = 0;
+        ch.just_triggered = false;
+        ch.freq = ch.target_freq;
+        shadow_.regs[c * 7 + 5] = ins.ad;
+        shadow_.regs[c * 7 + 6] = ins.sr;
     } else if (hrm == HR_41) {
         // Classic $41 pulse hard restart: keep gate OFF (bit 0 = 0) during HR tick
         // so the real note produces a guaranteed 0->1 GATE rising edge in reSID/SID!
@@ -454,11 +460,20 @@ void Player::fetch_row(int c) {
             case 0xD: // Master volume
                 master_vol_ = static_cast<uint8_t>(data & 0x0F);
                 break;
-            case 0xB: // Filter cutoff directly
-                flt_cutoff_ = static_cast<uint16_t>(data << 3);
+            case 0xB: // GT2: CMD_SETFILTERCTRL; ST64 legacy: cutoff directly
+                if (gt2_mode_) {
+                    flt_ctrl_ = data;
+                    if (!data) flt_ptr_ = 0;
+                } else {
+                    flt_cutoff_ = static_cast<uint16_t>(data << 3);
+                }
                 break;
-            case 0xC: // Filter resonance + routing
-                flt_ctrl_ = data;
+            case 0xC: // GT2: CMD_SETFILTERCUTOFF; ST64 legacy: resonance + routing
+                if (gt2_mode_) {
+                    flt_cutoff_ = static_cast<uint16_t>(data << 3);
+                } else {
+                    flt_ctrl_ = data;
+                }
                 break;
             case 0xA: // Set filter table pointer
                 flt_ptr_ = data;
@@ -500,56 +515,84 @@ void Player::fetch_row(int c) {
     }
 }
 
+void Player::run_wave_table(int c, int& est_cycles) {
+    ChannelState& ch = chn_[c];
+    if (!song_ || ch.ptr[WTBL] == 0) return;
+
+    est_cycles += 28;
+    int guard = 0;
+    while (guard++ < 8 && ch.ptr[WTBL] > 0 && ch.ptr[WTBL] <= MAX_TABLELEN) {
+        uint8_t idx = static_cast<uint8_t>(ch.ptr[WTBL] - 1);
+        uint8_t lt = song_->ltable[WTBL][idx];
+        uint8_t rt = song_->rtable[WTBL][idx];
+        if (lt == 0xFF) {
+            // Jump / Stop
+            ch.ptr[WTBL] = rt;
+            continue;
+        }
+        if (lt >= 0xF0) {
+            // GT2 wavetable commands (F0..FE)
+            ch.ptr[WTBL]++;
+            continue;
+        }
+        if (gt2_mode_ && lt >= 0x01 && lt <= 0x0F) {
+            // In GT2, 0x01..0x0F is a DELAY (hold previous waveform & note for lt frames)
+            if (ch.wave_time < lt) {
+                ch.wave_time++;
+                if (rt > 0x80 && rt <= 0xDF) {
+                    int n = FIRSTNOTE + (rt - 0x80);
+                    ch.note = static_cast<uint8_t>(std::clamp(n, (int)FIRSTNOTE, (int)LASTNOTE));
+                    ch.freq = note_freq(ch.note, song_->ntsc != 0);
+                } else if (rt < 0x80) {
+                    int n = ch.base_note + rt;
+                    ch.note = static_cast<uint8_t>(std::clamp(n, (int)FIRSTNOTE, (int)LASTNOTE));
+                    ch.freq = note_freq(ch.note, song_->ntsc != 0);
+                }
+                break;
+            }
+            ch.wave_time = 0;
+            ch.ptr[WTBL]++;
+            continue;
+        }
+        // Normal wave entry: 0x01..0xEF (includes TDT $08/$09 in non-GT2 mode, and GT2 $E0..$EF silent ctrl)
+        // Bit 0=0 forces gate OFF; bit 0=1 never re-opens gate after KEYOFF (---)!
+        if (gt2_mode_ && lt >= 0xE0 && lt <= 0xEF) {
+            ch.wave = lt & 0x0E;
+            if ((lt & 0x01) == 0) {
+                ch.gate = 0xFE;
+            }
+        } else if (lt >= 0x01 && lt <= 0xEF) {
+            ch.wave = lt & 0xFE;
+            if ((lt & 0x01) == 0) {
+                ch.gate = 0xFE;
+            }
+        }
+        if (rt == 0x80 && gt2_mode_) {
+            // GT2: 0x80 means keep current frequency unchanged
+        } else if (rt >= 0x80 && rt <= 0xDF) {
+            // Absolute note (C-0 = 0x80)
+            int n = FIRSTNOTE + (rt - 0x80);
+            ch.note = static_cast<uint8_t>(std::clamp(n, (int)FIRSTNOTE, (int)LASTNOTE));
+            ch.freq = note_freq(ch.note, song_->ntsc != 0);
+        } else if (rt != 0x00 && rt < 0x80) {
+            // Relative semitone offset
+            int n = ch.base_note + rt;
+            ch.note = static_cast<uint8_t>(std::clamp(n, (int)FIRSTNOTE, (int)LASTNOTE));
+            ch.freq = note_freq(ch.note, song_->ntsc != 0);
+        } else {
+            ch.freq = note_freq(ch.base_note, song_->ntsc != 0);
+        }
+        ch.ptr[WTBL]++;
+        break;
+    }
+}
+
 void Player::run_tables(int c, int& est_cycles) {
     ChannelState& ch = chn_[c];
     if (!song_) return;
 
     // WAVE table (GT2 compatible)
-    if (ch.ptr[WTBL] > 0) {
-        est_cycles += 28;
-        int guard = 0;
-        while (guard++ < 8 && ch.ptr[WTBL] > 0 && ch.ptr[WTBL] <= MAX_TABLELEN) {
-            uint8_t idx = static_cast<uint8_t>(ch.ptr[WTBL] - 1);
-            uint8_t lt = song_->ltable[WTBL][idx];
-            uint8_t rt = song_->rtable[WTBL][idx];
-            if (lt == 0xFF) {
-                // Jump / Stop
-                ch.ptr[WTBL] = rt;
-                continue;
-            }
-            if (lt >= 0xF0) {
-                // Delay / skip (simple GT2 support)
-                uint8_t delay = static_cast<uint8_t>(lt & 0x0F);
-                if (ch.wave_time < delay) { ch.wave_time++; break; }
-                ch.wave_time = 0;
-                ch.ptr[WTBL]++;
-                continue;
-            }
-            // Normal wave entry: 0x01..0xEF (includes $08 test-bit gate-OFF and $09 test-bit HR!)
-            // Bit 0=0 forces gate OFF; bit 0=1 never re-opens gate after KEYOFF (---)!
-            if (lt >= 0x01 && lt <= 0xEF) {
-                ch.wave = lt & 0xFE;
-                if ((lt & 0x01) == 0) {
-                    ch.gate = 0xFE;
-                }
-            }
-            if (rt >= 0x80 && rt <= 0xDF) {
-                // Absolute note (C-0 = 0x80)
-                int n = FIRSTNOTE + (rt - 0x80);
-                ch.note = static_cast<uint8_t>(std::clamp(n, (int)FIRSTNOTE, (int)LASTNOTE));
-                ch.freq = note_freq(ch.note, song_->ntsc != 0);
-            } else if (rt != 0x00 && rt < 0x80) {
-                // Relative semitone offset
-                int n = ch.base_note + rt;
-                ch.note = static_cast<uint8_t>(std::clamp(n, (int)FIRSTNOTE, (int)LASTNOTE));
-                ch.freq = note_freq(ch.note, song_->ntsc != 0);
-            } else {
-                ch.freq = note_freq(ch.base_note, song_->ntsc != 0);
-            }
-            ch.ptr[WTBL]++;
-            break;
-        }
-    }
+    run_wave_table(c, est_cycles);
 
     // PULSE table (GT2 compatible)
     if (ch.ptr[PTBL] > 0) {
@@ -766,9 +809,17 @@ void Player::commit_shadow(int& est_cycles) {
     est_cycles += writes * 8; // STA $D4xx + branch compare average
 }
 
+bool Player::subtick(int sub_idx) {
+    (void)sub_idx;
+    return false;
+}
+
 void Player::tick() {
     if (!song_) return;
     int est_cycles = 42; // IRQ save/restore + dispatcher overhead
+
+    // Track which channels execute a pre-note HR_TAKI stage this tick
+    bool pre_hr_active[MAX_CHN] = {false, false, false};
 
     // Advance pattern rows on tick 0 when playing
     if (playing_) {
@@ -781,13 +832,32 @@ void Player::tick() {
                 fetch_row(c);
                 est_cycles += 36;
             } else {
-                // Automatic per-instrument pre-gate-off (exact GT2 / TDT gate timer!)
-                uint8_t gt = song_->instr[ch.instr_num].gatetimer & 0x3F;
-                if (gt > 0 && ch.gate == 0xFF && ch.tick == static_cast<int8_t>(cur_tempo - std::min<uint8_t>(gt, cur_tempo - 1))) {
-                    const PatternRow& next_row = song_->patt[ch.patt_num][ch.patt_ptr];
-                    if (next_row.note >= FIRSTNOTE && next_row.note <= LASTNOTE) {
-                        ch.gate = 0xFE;
-                        shadow_.regs[c * 7 + 4] &= 0xFE;
+                const PatternRow& next_row = song_->patt[ch.patt_num][ch.patt_ptr];
+                if (next_row.note >= FIRSTNOTE && next_row.note <= LASTNOTE) {
+                    uint8_t next_inst = (next_row.inst != 0)
+                        ? static_cast<uint8_t>(std::clamp((int)next_row.inst, 0, MAX_INSTR - 1))
+                        : ch.instr_num;
+                    const Instrument& next_ins = song_->instr[next_inst];
+                    int ticks_left = static_cast<int>(cur_tempo) - static_cast<int>(ch.tick);
+
+                    if (next_ins.smart.hr_mode == HR_TAKI && next_row.cmd != 0x3) {
+                        // Zero-latency 1-tick pre-note hard restart right BEFORE the incoming note:
+                        //   ticks_left == 1: clean zero-drain + gate-OFF ($08/$40 + AD=00 / SR=00)
+                        // Leaves the previous note intact until the final tick, then fires on tick 0 with 0 ms delay!
+                        if (ticks_left == 1) {
+                            ch.gate = 0xFE;
+                            shadow_.regs[c * 7 + 5] = 0x00;
+                            shadow_.regs[c * 7 + 6] = 0x00;
+                            shadow_.regs[c * 7 + 4] = 0x08;
+                            pre_hr_active[c] = true;
+                        }
+                    } else {
+                        // Automatic per-instrument pre-gate-off (exact GT2 / TDT gate timer!)
+                        uint8_t gt = song_->instr[ch.instr_num].gatetimer & 0x3F;
+                        if (gt > 0 && ch.gate == 0xFF && ch.tick == static_cast<int8_t>(cur_tempo - std::min<uint8_t>(gt, cur_tempo - 1))) {
+                            ch.gate = 0xFE;
+                            shadow_.regs[c * 7 + 4] &= 0xFE;
+                        }
                     }
                 }
             }
@@ -805,6 +875,12 @@ void Player::tick() {
         ChannelState& ch = chn_[c];
         const Instrument& ins = song_->instr[ch.instr_num];
 
+        if (pre_hr_active[c]) {
+            // Keep pre-note HR_TAKI drain/spike alive for this tick (do not overwrite $D404/$D405/$D406)
+            est_cycles += 14;
+            continue;
+        }
+
         if (ch.hr_timer > 0) {
             if (ch.just_triggered) {
                 // Keep HR stage 1 alive for this entire subtick!
@@ -812,16 +888,7 @@ void Player::tick() {
                 est_cycles += 12;
                 continue;
             }
-            uint8_t hrm = ins.smart.hr_mode;
             ch.hr_timer--;
-            if (hrm == HR_TAKI && ch.hr_timer >= 1) {
-                // Stage 2 of Taki/Natural Beat HR: crisp gate-OFF pulse spike ($40 + 0F/00)
-                shadow_.regs[c * 7 + 5] = 0x0F;
-                shadow_.regs[c * 7 + 6] = 0x00;
-                shadow_.regs[c * 7 + 4] = static_cast<uint8_t>((ins.smart.hr_wave ? ins.smart.hr_wave : 0x40) & 0xFE);
-                est_cycles += 18;
-                continue;
-            }
             // HR finished -> load real AD/SR and immediately fall through to run_tables + wave+gate!
             ch.freq = note_freq(ch.base_note, song_->ntsc != 0);
             shadow_.regs[c * 7 + 5] = ins.ad;
@@ -851,41 +918,92 @@ void Player::tick() {
         shadow_.regs[base + 4] = ctrl;
     }
 
-    // Global filter table runner (GT2 compatible, zero-delay instant jump/mode/cutoff chaining!)
+    // Global filter table runner:
+    // - gt2_mode_ == true  (.sng imports): exact GT2 gplay.c single-step-per-tick machine & 8-bit delta
+    // - gt2_mode_ == false (.sht songs like song2.sht): exact original ST64 chaining & 11-bit delta
     if (flt_ptr_ > 0 && flt_ptr_ <= MAX_TABLELEN) {
         est_cycles += 22;
-        int guard = 0;
-        while (guard++ < 8 && flt_ptr_ > 0 && flt_ptr_ <= MAX_TABLELEN) {
+        if (gt2_mode_) {
             uint8_t idx = static_cast<uint8_t>(flt_ptr_ - 1);
             uint8_t lt = song_->ltable[FTBL][idx];
             uint8_t rt = song_->rtable[FTBL][idx];
+
+            // Jump / stop
             if (lt == 0xFF) {
                 flt_ptr_ = rt;
                 flt_time_ = 0;
-                continue;
             }
-            if (lt == 0x00) {
-                if (rt != 0) flt_cutoff_ = static_cast<uint16_t>(rt << 3);
-                flt_ptr_++;
-                flt_time_ = 0;
-                continue;
+            if (flt_ptr_ > 0 && flt_ptr_ <= MAX_TABLELEN) {
+                idx = static_cast<uint8_t>(flt_ptr_ - 1);
+                lt = song_->ltable[FTBL][idx];
+                rt = song_->rtable[FTBL][idx];
+
+                if (flt_time_ == 0) {
+                    if (lt >= 0x80 && lt <= 0xFE) {
+                        flt_type_ = static_cast<uint8_t>(lt & 0x70);
+                        uint8_t route = rt & 0x07;
+                        if (route == 0 && flt_per_instr_) route = static_cast<uint8_t>(1u << flt_owner_);
+                        flt_ctrl_ = static_cast<uint8_t>((rt & 0xF0) | route);
+                        flt_ptr_++;
+                        // GT2 allows combining type/ctrl row with ONE immediate cutoff set row (lt == 0x00)
+                        if (flt_ptr_ > 0 && flt_ptr_ <= MAX_TABLELEN &&
+                            song_->ltable[FTBL][flt_ptr_ - 1] == 0x00) {
+                            flt_cutoff_ = static_cast<uint16_t>(song_->rtable[FTBL][flt_ptr_ - 1] << 3);
+                            flt_ptr_++;
+                        }
+                    } else if (lt == 0x00) {
+                        flt_cutoff_ = static_cast<uint16_t>(rt << 3);
+                        flt_ptr_++;
+                    } else {
+                        // Active duration ramp (0x01..0x7F)
+                        flt_time_ = lt;
+                    }
+                } else {
+                    // Continue modulation step (GT2 delta is 8-bit $D416 units -> * 8 for 11-bit)
+                    int8_t delta = static_cast<int8_t>(rt);
+                    flt_cutoff_ = static_cast<uint16_t>(std::clamp(static_cast<int>(flt_cutoff_) + static_cast<int>(delta) * 8, 0, 2047));
+                    flt_time_--;
+                    if (flt_time_ == 0) {
+                        flt_ptr_++;
+                    }
+                }
             }
-            if (lt >= 0x80 && lt <= 0xFE) {
-                flt_type_ = static_cast<uint8_t>(lt & 0x70);
-                flt_ctrl_ = rt;
-                flt_ptr_++;
-                flt_time_ = 0;
-                continue;
+        } else {
+            int guard = 0;
+            while (guard++ < 8 && flt_ptr_ > 0 && flt_ptr_ <= MAX_TABLELEN) {
+                uint8_t idx = static_cast<uint8_t>(flt_ptr_ - 1);
+                uint8_t lt = song_->ltable[FTBL][idx];
+                uint8_t rt = song_->rtable[FTBL][idx];
+                if (lt == 0xFF) {
+                    flt_ptr_ = rt;
+                    flt_time_ = 0;
+                    continue;
+                }
+                if (lt == 0x00) {
+                    if (rt != 0) flt_cutoff_ = static_cast<uint16_t>(rt << 3);
+                    flt_ptr_++;
+                    flt_time_ = 0;
+                    continue;
+                }
+                if (lt >= 0x80 && lt <= 0xFE) {
+                    flt_type_ = static_cast<uint8_t>(lt & 0x70);
+                    uint8_t route = rt & 0x07;
+                    if (route == 0 && flt_per_instr_) route = static_cast<uint8_t>(1u << flt_owner_);
+                    flt_ctrl_ = static_cast<uint8_t>((rt & 0xF0) | route);
+                    flt_ptr_++;
+                    flt_time_ = 0;
+                    continue;
+                }
+                // Active duration ramp (0x01..0x7F) - original ST64 11-bit delta
+                int8_t delta = static_cast<int8_t>(rt);
+                flt_cutoff_ = static_cast<uint16_t>(std::clamp(static_cast<int>(flt_cutoff_) + delta, 0, 2047));
+                flt_time_++;
+                if (flt_time_ >= lt) {
+                    flt_time_ = 0;
+                    flt_ptr_++;
+                }
+                break;
             }
-            // Active duration ramp (0x01..0x7F)
-            int8_t delta = static_cast<int8_t>(rt);
-            flt_cutoff_ = static_cast<uint16_t>(std::clamp(static_cast<int>(flt_cutoff_) + delta, 0, 2047));
-            flt_time_++;
-            if (flt_time_ >= lt) {
-                flt_time_ = 0;
-                flt_ptr_++;
-            }
-            break;
         }
     }
 
@@ -991,6 +1109,7 @@ void Player::load_demo_song(Song& s) {
         ins.firstwave = 0x09;
         ins.ptr[WTBL] = 1;
         ins.smart.hr_mode = HR_OFF; ins.smart.hr_ticks = 0;
+        ins.smart.wtbl_mult = 2; // 2x (100Hz) crisp kick transient while song stays at 1x!
         ins.smart.flt_route = 1; ins.smart.flt_mode = 1; // LP
         ins.smart.flt_res = 0x06; ins.smart.flt_cutoff = 0x26;
         ins.smart.flt_env_amt = 88; ins.smart.flt_env_dec = 22;
