@@ -104,30 +104,41 @@ void AudioEngine::render(int16_t* out, int frames) {
     }
 
     int written = 0;
+    double slice_cycles = cycles_per_tick_ * 0.25; // 4 slices per song tick for per-instrument 2x/4x drums!
     while (written < frames) {
         if (cycles_until_tick_ <= 0.0) {
             uint8_t old_regs[25];
             std::memcpy(old_regs, player_->shadow().prev, 25);
-            player_->tick();
-            // Commit only changed registers in crisp C64 hardware order per voice:
-            // AD ($05) -> SR ($06) -> FREQ ($00-$01) -> PW ($02-$03) -> CTRL/GATE ($04) LAST!
-            static const int kVoiceOrder[7] = { 5, 6, 0, 1, 2, 3, 4 };
-            const SidShadow& sh = player_->shadow();
-            for (int c = 0; c < MAX_CHN; ++c) {
-                int base = c * 7;
-                for (int i = 0; i < 7; ++i) {
-                    int r = base + kVoiceOrder[i];
+
+            bool updated = false;
+            if (sub_slice_ == 0) {
+                player_->tick();
+                updated = true;
+            }
+
+            if (updated) {
+                // Commit only changed registers in crisp C64 hardware order per voice:
+                // AD ($05) -> SR ($06) -> FREQ ($00-$01) -> PW ($02-$03) -> CTRL/GATE ($04) LAST!
+                static const int kVoiceOrder[7] = { 5, 6, 0, 1, 2, 3, 4 };
+                const SidShadow& sh = player_->shadow();
+                for (int c = 0; c < MAX_CHN; ++c) {
+                    int base = c * 7;
+                    for (int i = 0; i < 7; ++i) {
+                        int r = base + kVoiceOrder[i];
+                        if (sh.regs[r] != old_regs[r]) {
+                            sid_->write(static_cast<reg8>(r), sh.regs[r]);
+                        }
+                    }
+                }
+                for (int r = 21; r < 25; ++r) {
                     if (sh.regs[r] != old_regs[r]) {
                         sid_->write(static_cast<reg8>(r), sh.regs[r]);
                     }
                 }
             }
-            for (int r = 21; r < 25; ++r) {
-                if (sh.regs[r] != old_regs[r]) {
-                    sid_->write(static_cast<reg8>(r), sh.regs[r]);
-                }
-            }
-            cycles_until_tick_ += cycles_per_tick_;
+
+            sub_slice_ = (sub_slice_ + 1) & 3;
+            cycles_until_tick_ += slice_cycles;
         }
 
         // Clock reSID up to the next player subtick boundary
