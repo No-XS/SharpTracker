@@ -44,4 +44,6 @@ src/%.o: src/%.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 clean:
-	rm -f $(APP_OBJS) $(RESID_OBJS) $(TARGET)
+	rm -f $(APP_OBJS) $(APP_OBJS:.o=.d) $(RESID_OBJS) $(TARGET)
+
+-include $(APP_OBJS:.o=.d)
