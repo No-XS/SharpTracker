@@ -8,6 +8,7 @@ class Exporter {
 public:
     static bool save_song(const Song& song, const std::string& path);
     static bool load_song(Song& song, const std::string& path);
+    static bool load_gt2_sng(Song& song, const std::string& path);
 
     // Export clean, commented, ultra-fast 6502 assembly source (.asm)
     static bool export_asm(const Song& song, const std::string& path);
