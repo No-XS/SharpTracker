@@ -6,6 +6,7 @@
 #include <vector>
 #include <cstring>
 #include <algorithm>
+#include <cstddef>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -14,9 +15,9 @@
 
 namespace st64 {
 
-// Simple magic header for .st64 binary format
+// Simple magic header for .st64 / .sht binary format
 static constexpr uint32_t ST64_MAGIC   = 0x34365453u; // "ST64"
-static constexpr uint32_t ST64_VERSION = 1;
+static constexpr uint32_t ST64_VERSION = 2;
 
 bool Exporter::save_song(const Song& song, const std::string& path) {
     std::ofstream f(path, std::ios::binary);
@@ -27,15 +28,270 @@ bool Exporter::save_song(const Song& song, const std::string& path) {
     return f.good();
 }
 
+bool Exporter::load_gt2_sng(Song& song, const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+
+    char ident[4] = {};
+    f.read(ident, 4);
+    if (!f) return false;
+    if (std::memcmp(ident, "GTS3", 4) != 0 &&
+        std::memcmp(ident, "GTS4", 4) != 0 &&
+        std::memcmp(ident, "GTS5", 4) != 0) {
+        return false;
+    }
+
+    auto read_u8 = [&](uint8_t& out) -> bool {
+        char ch = 0;
+        if (!f.read(&ch, 1)) return false;
+        out = static_cast<uint8_t>(ch);
+        return true;
+    };
+
+    // Reset song cleanly without putting a 139 KB Song object on the stack
+    std::memset(song.name, 0, sizeof(song.name));
+    std::memset(song.author, 0, sizeof(song.author));
+    std::memset(song.copyright, 0, sizeof(song.copyright));
+    std::memset(song.order, 0, sizeof(song.order));
+    std::memset(song.order_len, 0, sizeof(song.order_len));
+    std::memset(song.ltable, 0, sizeof(song.ltable));
+    std::memset(song.rtable, 0, sizeof(song.rtable));
+    for (int p = 0; p < MAX_PATT; ++p) {
+        song.patt_len[p] = 64;
+        for (int r = 0; r < MAX_PATTROWS; ++r) {
+            song.patt[p][r] = {REST, 0, 0, 0};
+        }
+        song.patt[p][64] = {ENDPATT, 0, 0, 0};
+    }
+    for (int s = 0; s < MAX_SONGS; ++s) {
+        for (int c = 0; c < MAX_CHN; ++c) {
+            song.order[s][c][0] = 0;
+            song.order[s][c][1] = LOOPSONG;
+            song.order[s][c][2] = 0;
+            song.order_len[s][c] = 1;
+        }
+    }
+    for (int i = 0; i < MAX_INSTR; ++i) {
+        song.instr[i] = Instrument{};
+        // Neutral GT2-compatible smart settings
+        song.instr[i].smart.hr_mode = HR_TEST;
+        song.instr[i].smart.hr_ticks = 1;
+        song.instr[i].smart.hr_ad = 0x00;
+        song.instr[i].smart.hr_sr = 0x00;
+        song.instr[i].smart.hr_wave = 0x08;
+        song.instr[i].smart.gate_len = 0;
+        song.instr[i].smart.wtbl_mult = 1;
+        song.instr[i].smart.flt_mode = 0;
+        song.instr[i].smart.arp_preset = ARP_OFF;
+        song.instr[i].smart.pw_lfo_shape = PW_LFO_OFF;
+    }
+    song.instr[0].ad = 0;
+    song.instr[0].sr = 0;
+    song.instr[0].firstwave = 0;
+    std::strncpy(song.instr[0].name, "---", MAX_INSTRNAMELEN);
+
+    // GT2 classic global settings
+    song.multiplier = 1;
+    song.ntsc = 0;
+    song.sid_model = 1; // 8580 default for GT2 imports (user can toggle Alt+S)
+    song.adparam = 0x0F00;
+    song.default_tempo = 6;
+
+    // 1. Metadata strings (32 bytes each in GT2)
+    f.read(song.name, MAX_STR);
+    f.read(song.author, MAX_STR);
+    f.read(song.copyright, MAX_STR);
+    song.name[MAX_STR] = '\0';
+    song.author[MAX_STR] = '\0';
+    song.copyright[MAX_STR] = '\0';
+    if (!f) return false;
+
+    // 2. Orderlists
+    uint8_t num_songs = 0;
+    if (!read_u8(num_songs)) return false;
+    for (int d = 0; d < num_songs; ++d) {
+        for (int c = 0; c < MAX_CHN; ++c) {
+            uint8_t len = 0;
+            if (!read_u8(len)) return false;
+            int loadsize = static_cast<int>(len) + 1;
+            if (d < MAX_SONGS) {
+                int to_read = std::min(loadsize, MAX_SONGLEN + 2);
+                f.read(reinterpret_cast<char*>(song.order[d][c]), to_read);
+                if (loadsize > to_read) f.seekg(loadsize - to_read, std::ios::cur);
+                // Compute order_len up to LOOPSONG (0xFF)
+                int olen = 0;
+                while (olen < MAX_SONGLEN && olen < to_read && song.order[d][c][olen] != LOOPSONG) {
+                    ++olen;
+                }
+                song.order_len[d][c] = olen > 0 ? olen : 1;
+            } else {
+                f.seekg(loadsize, std::ios::cur);
+            }
+        }
+    }
+    if (!f) return false;
+
+    // 3. Instruments (1-based)
+    uint8_t num_instr = 0;
+    if (!read_u8(num_instr)) return false;
+    for (int c = 1; c <= num_instr; ++c) {
+        uint8_t ad=0, sr=0, w=0, p=0, fl=0, sp=0, vd=0, gt=0, fw=0;
+        char iname[MAX_INSTRNAMELEN] = {};
+        if (!read_u8(ad) || !read_u8(sr) || !read_u8(w) || !read_u8(p) ||
+            !read_u8(fl) || !read_u8(sp) || !read_u8(vd) || !read_u8(gt) || !read_u8(fw)) {
+            return false;
+        }
+        f.read(iname, MAX_INSTRNAMELEN);
+        if (c < MAX_INSTR) {
+            Instrument& ins = song.instr[c];
+            ins.ad = ad;
+            ins.sr = sr;
+            ins.ptr[WTBL] = w;
+            ins.ptr[PTBL] = p;
+            ins.ptr[FTBL] = fl;
+            ins.ptr[STBL] = sp;
+            ins.vibdelay = vd;
+            ins.gatetimer = gt;
+            ins.firstwave = fw;
+            std::memcpy(ins.name, iname, MAX_INSTRNAMELEN);
+            ins.name[MAX_INSTRNAMELEN] = '\0';
+            // Respect GT2's no-hard-restart flag (bit 6 of gatetimer)
+            if (gt & 0x40) {
+                ins.smart.hr_mode = HR_OFF;
+                ins.smart.hr_ticks = 0;
+            } else {
+                ins.smart.hr_mode = HR_TEST;
+                ins.smart.hr_ticks = 1;
+                ins.smart.hr_wave = (fw >= 0x10) ? (fw & 0xFE) : 0x08;
+            }
+        }
+    }
+    if (!f) return false;
+
+    // 4. Tables (WTBL, PTBL, FTBL, STBL)
+    for (int t = 0; t < MAX_TABLES; ++t) {
+        uint8_t loadsize = 0;
+        if (!read_u8(loadsize)) return false;
+        int to_read = std::min<int>(loadsize, MAX_TABLELEN);
+        f.read(reinterpret_cast<char*>(song.ltable[t]), to_read);
+        if (loadsize > to_read) f.seekg(loadsize - to_read, std::ios::cur);
+        f.read(reinterpret_cast<char*>(song.rtable[t]), to_read);
+        if (loadsize > to_read) f.seekg(loadsize - to_read, std::ios::cur);
+    }
+    if (!f) return false;
+
+    // 5. Patterns
+    uint8_t num_patt = 0;
+    if (!read_u8(num_patt)) return false;
+    for (int p = 0; p < num_patt; ++p) {
+        uint8_t rows = 0;
+        if (!read_u8(rows)) return false;
+        int bytes = static_cast<int>(rows) * 4;
+        if (p < MAX_PATT) {
+            int max_bytes = (MAX_PATTROWS + 1) * 4;
+            int to_read = std::min(bytes, max_bytes);
+            f.read(reinterpret_cast<char*>(song.patt[p]), to_read);
+            if (bytes > to_read) f.seekg(bytes - to_read, std::ios::cur);
+            // Count actual pattern length up to ENDPATT
+            int plen = 0;
+            while (plen < MAX_PATTROWS && song.patt[p][plen].note != ENDPATT) {
+                ++plen;
+            }
+            song.patt_len[p] = plen > 0 ? plen : 1;
+        } else {
+            f.seekg(bytes, std::ios::cur);
+        }
+    }
+
+    return f.good() || f.eof();
+}
+
 bool Exporter::load_song(Song& song, const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
+    char ident[4] = {};
+    f.read(ident, 4);
+    if (!f) return false;
+    if (std::memcmp(ident, "GTS3", 4) == 0 ||
+        std::memcmp(ident, "GTS4", 4) == 0 ||
+        std::memcmp(ident, "GTS5", 4) == 0) {
+        f.close();
+        return load_gt2_sng(song, path);
+    }
+    f.seekg(0, std::ios::beg);
     uint32_t magic = 0, ver = 0;
     f.read(reinterpret_cast<char*>(&magic), sizeof(magic));
     f.read(reinterpret_cast<char*>(&ver), sizeof(ver));
-    if (magic != ST64_MAGIC || ver != ST64_VERSION) return false;
-    f.read(reinterpret_cast<char*>(&song), sizeof(Song));
-    return f.good();
+    if (magic != ST64_MAGIC) return false;
+
+    if (ver == ST64_VERSION) {
+        f.read(reinterpret_cast<char*>(&song), sizeof(Song));
+        return f.good();
+    }
+
+    // Backwards-compatible loader for legacy v1 .sht files (before SmartInstr::wtbl_mult existed)
+    if (ver == 1) {
+        f.seekg(0, std::ios::end);
+        std::streamoff total = f.tellg();
+        f.seekg(8, std::ios::beg);
+        std::streamoff payload = total - 8;
+        // Exact size check: v1 SmartInstr was 32 bytes (2 bytes smaller than v2 due to pw_base alignment)
+        struct SmartV1 {
+            uint8_t hr_mode, hr_ticks, hr_ad, hr_sr, hr_wave, gate_len;
+            uint8_t flt_mode, flt_res, flt_route, flt_cutoff, flt_env_amt, flt_env_dec, flt_curve, flt_keytrack;
+            uint8_t arp_preset, arp_speed, arp_swing, arp_scale, arp_root, arp_hr;
+            int8_t  arp_custom[4];
+            uint16_t pw_base;
+            uint8_t pw_lfo_shape, pw_lfo_spd, pw_lfo_dep, pw_keytrack, pw_reset;
+        };
+        const std::streamoff expected_v1 = static_cast<std::streamoff>(
+            sizeof(Song) - MAX_INSTR * (sizeof(SmartInstr) - sizeof(SmartV1))
+        );
+        if (payload == expected_v1) {
+            // Copy everything before instr[], read each instr with v1 SmartInstr, then copy the rest!
+            std::streamoff instr_off = static_cast<std::streamoff>(offsetof(Song, instr));
+            f.read(reinterpret_cast<char*>(&song), instr_off);
+            for (int i = 0; i < MAX_INSTR; ++i) {
+                Instrument& dst = song.instr[i];
+                std::streamsize head = static_cast<std::streamsize>(offsetof(Instrument, smart));
+                f.read(reinterpret_cast<char*>(&dst), head);
+                SmartV1 sv1{};
+                f.read(reinterpret_cast<char*>(&sv1), sizeof(SmartV1));
+                dst.smart.hr_mode = sv1.hr_mode;
+                dst.smart.hr_ticks = sv1.hr_ticks;
+                dst.smart.hr_ad = sv1.hr_ad;
+                dst.smart.hr_sr = sv1.hr_sr;
+                dst.smart.hr_wave = sv1.hr_wave;
+                dst.smart.gate_len = sv1.gate_len;
+                dst.smart.wtbl_mult = 1;
+                dst.smart.flt_mode = sv1.flt_mode;
+                dst.smart.flt_res = sv1.flt_res;
+                dst.smart.flt_route = sv1.flt_route;
+                dst.smart.flt_cutoff = sv1.flt_cutoff;
+                dst.smart.flt_env_amt = sv1.flt_env_amt;
+                dst.smart.flt_env_dec = sv1.flt_env_dec;
+                dst.smart.flt_curve = sv1.flt_curve;
+                dst.smart.flt_keytrack = sv1.flt_keytrack;
+                dst.smart.arp_preset = sv1.arp_preset;
+                dst.smart.arp_speed = sv1.arp_speed;
+                dst.smart.arp_swing = sv1.arp_swing;
+                dst.smart.arp_scale = sv1.arp_scale;
+                dst.smart.arp_root = sv1.arp_root;
+                dst.smart.arp_hr = sv1.arp_hr;
+                std::memcpy(dst.smart.arp_custom, sv1.arp_custom, 4);
+                dst.smart.pw_base = sv1.pw_base;
+                dst.smart.pw_lfo_shape = sv1.pw_lfo_shape;
+                dst.smart.pw_lfo_spd = sv1.pw_lfo_spd;
+                dst.smart.pw_lfo_dep = sv1.pw_lfo_dep;
+                dst.smart.pw_keytrack = sv1.pw_keytrack;
+                dst.smart.pw_reset = sv1.pw_reset;
+            }
+            std::streamoff after_off = static_cast<std::streamoff>(offsetof(Song, ltable));
+            f.read(reinterpret_cast<char*>(&song) + after_off, sizeof(Song) - after_off);
+            return f.good();
+        }
+    }
+    return false;
 }
 
 // Helper to write big-endian 16-bit word (PSID header)
@@ -171,6 +427,7 @@ bool Exporter::export_asm(const Song& song, const std::string& path) {
         f << "$" << std::setw(2) << (int)ins.smart.hr_ticks << ", ";
         f << "$" << std::setw(2) << (int)ins.smart.hr_wave << ", ";
         f << "$" << std::setw(2) << (int)ins.smart.gate_len << ", ";
+        f << "$" << std::setw(2) << (int)ins.smart.wtbl_mult << ", ";
         f << "$" << std::setw(2) << (int)ins.smart.flt_cutoff << ", ";
         f << "$" << std::setw(2) << (int)ins.smart.flt_env_amt << ", ";
         f << "$" << std::setw(2) << (int)ins.smart.flt_env_dec << ", ";
@@ -215,8 +472,9 @@ static std::vector<uint8_t> build_6502_payload(const Song& song, uint16_t load_a
     sim.play_song(0, 0);
 
     int mult = song.multiplier ? song.multiplier : 1;
-    int hz = (song.ntsc ? NTSC_FRAMERATE : PAL_FRAMERATE) * mult;
-    int max_ticks = std::min(hz * 20, 1200); // up to 20s or 1200 subticks (stays well inside C64 64KB RAM!)
+    // Allow up to 10,000 ticks or ~48 KB stream (keeps code+stream strictly below $D000 I/O on real C64!)
+    int eff_mult = mult;
+    int max_ticks = 10000;
 
     // Delta-encoded register stream:
     // For each tick: [count] followed by count * ([reg_idx] [val])
@@ -229,13 +487,25 @@ static std::vector<uint8_t> build_6502_payload(const Song& song, uint16_t load_a
         sim.tick();
         const uint8_t* regs = sim.shadow().regs;
         std::vector<std::pair<uint8_t, uint8_t>> changes;
-        for (int r = 0; r < 25; ++r) {
+        // Write in crisp C64 hardware order per voice: AD -> SR -> FREQ -> PW -> CTRL LAST!
+        static const int kVoiceOrder[7] = { 5, 6, 0, 1, 2, 3, 4 };
+        for (int c = 0; c < MAX_CHN; ++c) {
+            int base = c * 7;
+            for (int i = 0; i < 7; ++i) {
+                int r = base + kVoiceOrder[i];
+                if (regs[r] != prev[r]) {
+                    changes.push_back({static_cast<uint8_t>(r), regs[r]});
+                    prev[r] = regs[r];
+                }
+            }
+        }
+        for (int r = 21; r < 25; ++r) {
             if (regs[r] != prev[r]) {
                 changes.push_back({static_cast<uint8_t>(r), regs[r]});
                 prev[r] = regs[r];
             }
         }
-        if (stream.size() + 2 + changes.size() * 2 > 42000) break;
+        if (stream.size() + 2 + changes.size() * 2 > 48800) break;
         stream.push_back(static_cast<uint8_t>(changes.size()));
         for (auto& kv : changes) {
             stream.push_back(kv.first);
@@ -274,6 +544,17 @@ static std::vector<uint8_t> build_6502_payload(const Song& song, uint16_t load_a
     emit(0x10); emit(0xFA);                                   // BPL .clr (-6)
     emit(0xA9); emit(0x0F);                                   // LDA #$0F
     emit(0x8D); emit_u16(0xD418);                             // STA $D418
+    // If multispeed (eff_mult > 1), program CIA1 Timer A ($DC04/$DC05) in init() so ALL SID players
+    // (sidplayfp, VICE, WinSID, XMPlay, DeepSID) know the exact 100Hz/200Hz/400Hz play rate!
+    if (eff_mult > 1) {
+        double clk = song.ntsc ? NTSC_CLOCK : PAL_CLOCK;
+        int hz = (song.ntsc ? NTSC_FRAMERATE : PAL_FRAMERATE) * eff_mult;
+        uint16_t cia = static_cast<uint16_t>(std::max(1000.0, clk / static_cast<double>(hz)));
+        emit(0xA9); emit(static_cast<uint8_t>(cia & 0xFF));       // LDA #<cia
+        emit(0x8D); emit_u16(0xDC04);                             // STA $DC04
+        emit(0xA9); emit(static_cast<uint8_t>((cia >> 8) & 0xFF));// LDA #>cia
+        emit(0x8D); emit_u16(0xDC05);                             // STA $DC05
+    }
     emit(0x60);                                               // RTS
 
     // Patch play jump
@@ -299,11 +580,12 @@ static std::vector<uint8_t> build_6502_payload(const Song& song, uint16_t load_a
     size_t go_off = code.size();
     emit(0xAA);                                               // TAX (X = count)
     emit(0xF0); size_t done_br = code.size(); emit(0x00);     // BEQ .done
-    // .wloop:
+    // .wloop: (NOTE: next_byte sets Y=0, so stash reg_idx in ZP $FD!)
     size_t wloop_off = code.size();
     emit(0x20); next_call2 = code.size(); emit_u16(0x0000);   // JSR next_byte -> reg index
-    emit(0xA8);                                               // TAY
+    emit(0x85); emit(0xFD);                                   // STA $FD (save reg index!)
     emit(0x20); next_call3 = code.size(); emit_u16(0x0000);   // JSR next_byte -> value
+    emit(0xA4); emit(0xFD);                                   // LDY $FD (restore reg index!)
     emit(0x99); emit_u16(0xD400);                             // STA $D400,Y
     emit(0xCA);                                               // DEX
     emit(0xD0); emit(static_cast<uint8_t>((int)wloop_off - (int)(code.size() + 1))); // BNE .wloop
@@ -347,20 +629,21 @@ bool Exporter::export_sid(const Song& song, const std::string& path) {
     const uint16_t load_addr = 0x1000;
     std::vector<uint8_t> payload = build_6502_payload(song, load_addr);
 
-    // Build PSID v2 header (124 bytes)
+    // Build standard HVSC-compatible PSID v2 header (124 bytes)
+    // loadAddress = 0x0000 with little-endian 2-byte load address ($00,$10) prepended to data!
     std::vector<uint8_t> out;
     out.reserve(124 + 2 + payload.size());
 
     out.push_back('P'); out.push_back('S'); out.push_back('I'); out.push_back('D');
     write_be16(out, 0x0002);        // version 2
     write_be16(out, 0x007C);        // dataOffset = 124
-    write_be16(out, load_addr);     // loadAddress
-    write_be16(out, load_addr);     // initAddress
-    write_be16(out, load_addr + 3); // playAddress
+    write_be16(out, 0x0000);        // loadAddress = 0 -> read little-endian from first 2 data bytes
+    write_be16(out, load_addr);     // initAddress = $1000
+    write_be16(out, load_addr + 3); // playAddress = $1003
     write_be16(out, 0x0001);        // songs
     write_be16(out, 0x0001);        // startSong
 
-    // speed bits: 0 = VBI (50/60Hz), 1 = CIA1 timer (for multispeed)
+    // speed bits: 0 = VBI (50/60Hz), 1 = CIA1 timer (for global multispeed via F11)
     uint32_t speed_flags = (song.multiplier > 1) ? 1u : 0u;
     write_be32(out, speed_flags);
 
@@ -380,7 +663,11 @@ bool Exporter::export_sid(const Song& song, const std::string& path) {
     write_be16(out, flags);
     out.push_back(0); // startPage
     out.push_back(0); // pageLength
-    write_be16(out, 0); // secondSIDAddress
+    write_be16(out, 0); // secondSIDAddress / thirdSIDAddress
+
+    // Prepend C64 little-endian load address ($1000) required by HVSC/sidplayfp/WebSID players!
+    out.push_back(static_cast<uint8_t>(load_addr & 0xFF));
+    out.push_back(static_cast<uint8_t>((load_addr >> 8) & 0xFF));
 
     out.insert(out.end(), payload.begin(), payload.end());
 
@@ -448,8 +735,8 @@ std::string Exporter::dialog_open_sht() {
     char file_buf[MAX_PATH] = {};
     OPENFILENAMEA ofn{};
     ofn.lStructSize = sizeof(ofn);
-    ofn.lpstrTitle  = "Open SharpTracker 64 Song";
-    ofn.lpstrFilter = "SharpTracker Songs (*.sht)\0*.sht\0Legacy ST64 (*.st64)\0*.st64\0All Files (*.*)\0*.*\0";
+    ofn.lpstrTitle  = "Open Song (.sht / GoatTracker .sng)";
+    ofn.lpstrFilter = "All Supported (*.sht;*.sng)\0*.sht;*.sng\0SharpTracker Songs (*.sht)\0*.sht\0GoatTracker 2 Songs (*.sng)\0*.sng\0Legacy ST64 (*.st64)\0*.st64\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile   = file_buf;
     ofn.nMaxFile    = sizeof(file_buf);
     ofn.lpstrInitialDir = "songs";
@@ -471,7 +758,21 @@ std::string Exporter::dialog_save_sht(const std::string& default_name) {
 std::string Exporter::dialog_save_file(const char* title, const char* filter, const char* def_ext, const char* def_name) {
 #ifdef _WIN32
     char file_buf[MAX_PATH] = {};
-    if (def_name) std::strncpy(file_buf, def_name, sizeof(file_buf) - 1);
+    std::string init_dir;
+    if (def_name && *def_name) {
+        std::string norm(def_name);
+        for (char& ch : norm) {
+            if (ch == '/') ch = '\\';
+        }
+        size_t slash = norm.find_last_of('\\');
+        if (slash != std::string::npos) {
+            init_dir = norm.substr(0, slash);
+            std::string base = norm.substr(slash + 1);
+            std::strncpy(file_buf, base.c_str(), sizeof(file_buf) - 1);
+        } else {
+            std::strncpy(file_buf, norm.c_str(), sizeof(file_buf) - 1);
+        }
+    }
     OPENFILENAMEA ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.lpstrTitle  = title;
@@ -479,6 +780,11 @@ std::string Exporter::dialog_save_file(const char* title, const char* filter, co
     ofn.lpstrDefExt = def_ext;
     ofn.lpstrFile   = file_buf;
     ofn.nMaxFile    = sizeof(file_buf);
+    if (!init_dir.empty()) {
+        ofn.lpstrInitialDir = init_dir.c_str();
+    } else {
+        ofn.lpstrInitialDir = "songs";
+    }
     ofn.Flags       = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (GetSaveFileNameA(&ofn)) return std::string(file_buf);
 #else
