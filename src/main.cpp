@@ -178,39 +178,40 @@ static void adjust_smart_field(SmartInstr& sm, int pos, int delta) {
         case 3:  clamp_u8(sm.hr_sr, 0, 255); break;
         case 4:  clamp_u8(sm.hr_wave, 0, 255); break;
         case 5:  clamp_u8(sm.gate_len, 0, 255); break;
-        case 6:  clamp_u8(sm.flt_route, 0, 1); break;
-        case 7:  clamp_u8(sm.flt_mode, 0, 7); break;
-        case 8:  clamp_u8(sm.flt_res, 0, 15); break;
-        case 9:  clamp_u8(sm.flt_cutoff, 0, 255); break;
-        case 10: clamp_u8(sm.flt_curve, 0, FCURVE_COUNT - 1); break;
-        case 11: {
+        case 6:  break; // reserved (WS 1+ removed; global speed uses F11)
+        case 7:  clamp_u8(sm.flt_route, 0, 1); break;
+        case 8:  clamp_u8(sm.flt_mode, 0, 7); break;
+        case 9:  clamp_u8(sm.flt_res, 0, 15); break;
+        case 10: clamp_u8(sm.flt_cutoff, 0, 255); break;
+        case 11: clamp_u8(sm.flt_curve, 0, FCURVE_COUNT - 1); break;
+        case 12: {
             int nv = std::clamp((int)(int8_t)sm.flt_env_amt + delta * 4, -128, 127);
             sm.flt_env_amt = static_cast<uint8_t>((int8_t)nv);
             break;
         }
-        case 12: clamp_u8(sm.flt_env_dec, 1, 255); break;
-        case 13: clamp_u8(sm.flt_keytrack, 0, 127); break;
-        case 14: clamp_u8(sm.arp_preset, 0, ARP_COUNT - 1); break;
-        case 15: clamp_u8(sm.arp_speed, 1, 15); break;
-        case 16: clamp_u8(sm.arp_swing, 0, 7); break;
-        case 17: clamp_u8(sm.arp_scale, 0, SCALE_COUNT - 1); break;
-        case 18: clamp_u8(sm.arp_root, 0, 11); break;
-        case 19: clamp_u8(sm.arp_hr, 0, 1); break;
-        case 20: {
+        case 13: clamp_u8(sm.flt_env_dec, 1, 255); break;
+        case 14: clamp_u8(sm.flt_keytrack, 0, 127); break;
+        case 15: clamp_u8(sm.arp_preset, 0, ARP_COUNT - 1); break;
+        case 16: clamp_u8(sm.arp_speed, 1, 15); break;
+        case 17: clamp_u8(sm.arp_swing, 0, 7); break;
+        case 18: clamp_u8(sm.arp_scale, 0, SCALE_COUNT - 1); break;
+        case 19: clamp_u8(sm.arp_root, 0, 11); break;
+        case 20: clamp_u8(sm.arp_hr, 0, 1); break;
+        case 21: {
             int nv = std::clamp((int)sm.pw_base + delta * 64, 0x0040, 0x0FC0);
             sm.pw_base = static_cast<uint16_t>(nv);
             break;
         }
-        case 21: clamp_u8(sm.pw_lfo_shape, 0, PW_LFO_COUNT - 1); break;
-        case 22: clamp_u8(sm.pw_lfo_spd, 1, 127); break;
-        case 23: clamp_u8(sm.pw_lfo_dep, 0, 127); break;
-        case 24: clamp_u8(sm.pw_keytrack, 0, 127); break;
-        case 25: clamp_u8(sm.pw_reset, 0, 1); break;
+        case 22: clamp_u8(sm.pw_lfo_shape, 0, PW_LFO_COUNT - 1); break;
+        case 23: clamp_u8(sm.pw_lfo_spd, 1, 127); break;
+        case 24: clamp_u8(sm.pw_lfo_dep, 0, 127); break;
+        case 25: clamp_u8(sm.pw_keytrack, 0, 127); break;
+        case 26: clamp_u8(sm.pw_reset, 0, 1); break;
         default: break;
     }
 }
 
-static void draw_smart_panel(Screen& scr, const Song& song, const EditorState& ed, uint8_t cc) {
+static void draw_smart_panel(Screen& scr, const Song& song, const Player& player, const EditorState& ed, uint8_t cc) {
     const Instrument& ins = song.instr[ed.ei_num];
     const SmartInstr& sm = ins.smart;
     static const char* kRootNames[12] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
@@ -226,7 +227,7 @@ static void draw_smart_panel(Screen& scr, const Song& song, const EditorState& e
     };
 
     // Hard Restart + TDT-style Gate-Off Length
-    scr.printtext(52, 9, CTITLE, "HARD-RESTART + GATE-OFF LENGTH");
+    scr.printtext(52, 9, CTITLE, "HARD-RESTART + GATE LENGTH");
     scr.printf(52, 10, row_col(0), "Mode:%-4s", Player::hr_mode_name(sm.hr_mode)); mark(0, 57, 10, 4);
     scr.printf(62, 10, row_col(1), "T:%d", sm.hr_ticks);              mark(1, 64, 10, 1);
     scr.printf(66, 10, row_col(2), "AD:%02X", sm.hr_ad);              mark(2, 69, 10, 2);
@@ -236,36 +237,37 @@ static void draw_smart_panel(Screen& scr, const Song& song, const EditorState& e
 
     // Smart Filter
     scr.printtext(52, 12, CTITLE, "SMART FILTER (6581/8580)");
-    scr.printf(52, 13, row_col(6), "Route: %s", sm.flt_route ? "ON " : "OFF"); mark(6, 59, 13, 3);
-    scr.printf(65, 13, row_col(7), "Mode: %-5s", Player::filter_mode_name(sm.flt_mode)); mark(7, 71, 13, 5);
-    scr.printf(79, 13, row_col(8), "Res:%01X", sm.flt_res);           mark(8, 83, 13, 1);
+    scr.printf(52, 13, row_col(7), "Route: %s", sm.flt_route ? "ON " : "OFF"); mark(7, 59, 13, 3);
+    scr.printf(65, 13, row_col(8), "Mode: %-5s", Player::filter_mode_name(sm.flt_mode)); mark(8, 71, 13, 5);
+    scr.printf(79, 13, row_col(9), "Res:%01X", sm.flt_res);           mark(9, 83, 13, 1);
 
-    scr.printf(52, 14, row_col(9), "Cut:  %02X", sm.flt_cutoff);      mark(9, 58, 14, 2);
-    scr.printf(65, 14, row_col(10), "Crv: %-4s", Player::filter_curve_name(sm.flt_curve)); mark(10, 70, 14, 4);
-    scr.printf(79, 14, row_col(11), "Env:%+4d", (int)(int8_t)sm.flt_env_amt); mark(11, 83, 14, 4);
+    scr.printf(52, 14, row_col(10), "Cut:  %02X", sm.flt_cutoff);     mark(10, 58, 14, 2);
+    scr.printf(65, 14, row_col(11), "Crv: %-4s", Player::filter_curve_name(sm.flt_curve)); mark(11, 70, 14, 4);
+    scr.printf(79, 14, row_col(12), "Env:%+4d", (int)(int8_t)sm.flt_env_amt); mark(12, 83, 14, 4);
 
-    scr.printf(52, 15, row_col(12), "Dec: %3d", sm.flt_env_dec);      mark(12, 57, 15, 3);
-    scr.printf(65, 15, row_col(13), "KeyTrk: %3d", sm.flt_keytrack);  mark(13, 73, 15, 3);
+    scr.printf(52, 15, row_col(13), "Dec: %3d", sm.flt_env_dec);      mark(13, 57, 15, 3);
+    scr.printf(64, 15, row_col(14), "KeyTrk:%3d", sm.flt_keytrack);   mark(14, 71, 15, 3);
+    scr.printf(77, 15, row_col(27), "PerIns:%-3s", player.filter_per_instr() ? "YES" : "NO"); mark(27, 84, 15, 3);
 
     // Smart Arp
     scr.printtext(52, 17, CTITLE, "SMART ARP (CHORD + SCALE LOCK)");
-    scr.printf(52, 18, row_col(14), "Chord:%-4s", Player::arp_preset_name(sm.arp_preset)); mark(14, 58, 18, 4);
-    scr.printf(65, 18, row_col(15), "Spd:%2d", sm.arp_speed);         mark(15, 69, 18, 2);
-    scr.printf(75, 18, row_col(16), "Swing:%d", sm.arp_swing);        mark(16, 81, 18, 1);
+    scr.printf(52, 18, row_col(15), "Chord:%-4s", Player::arp_preset_name(sm.arp_preset)); mark(15, 58, 18, 4);
+    scr.printf(65, 18, row_col(16), "Spd:%2d", sm.arp_speed);         mark(16, 69, 18, 2);
+    scr.printf(75, 18, row_col(17), "Swing:%d", sm.arp_swing);        mark(17, 81, 18, 1);
 
-    scr.printf(52, 19, row_col(17), "Scale:%-6s", Player::scale_name(sm.arp_scale)); mark(17, 58, 19, 6);
-    scr.printf(65, 19, row_col(18), "Root:%-2s", kRootNames[sm.arp_root % 12]); mark(18, 70, 19, 2);
-    scr.printf(75, 19, row_col(19), "StepHR:%s", sm.arp_hr ? "ON " : "OFF"); mark(19, 82, 19, 3);
+    scr.printf(52, 19, row_col(18), "Scale:%-6s", Player::scale_name(sm.arp_scale)); mark(18, 58, 19, 6);
+    scr.printf(65, 19, row_col(19), "Root:%-2s", kRootNames[sm.arp_root % 12]); mark(19, 70, 19, 2);
+    scr.printf(75, 19, row_col(20), "StepHR:%s", sm.arp_hr ? "ON " : "OFF"); mark(20, 82, 19, 3);
 
     // Smart Pulse
     scr.printtext(52, 21, CTITLE, "SMART PULSE (PWM LFO + TRACKING)");
-    scr.printf(52, 22, row_col(20), "Base:%03X", sm.pw_base);         mark(20, 57, 22, 3);
-    scr.printf(65, 22, row_col(21), "LFO:%-4s", Player::pw_lfo_name(sm.pw_lfo_shape)); mark(21, 69, 22, 4);
-    scr.printf(76, 22, row_col(22), "Spd:%3d", sm.pw_lfo_spd);        mark(22, 80, 22, 3);
+    scr.printf(52, 22, row_col(21), "Base:%03X", sm.pw_base);         mark(21, 57, 22, 3);
+    scr.printf(65, 22, row_col(22), "LFO:%-4s", Player::pw_lfo_name(sm.pw_lfo_shape)); mark(22, 69, 22, 4);
+    scr.printf(76, 22, row_col(23), "Spd:%3d", sm.pw_lfo_spd);        mark(23, 80, 22, 3);
 
-    scr.printf(52, 23, row_col(23), "Dep: %3d", sm.pw_lfo_dep);       mark(23, 57, 23, 3);
-    scr.printf(65, 23, row_col(24), "KeyTrk:%3d", sm.pw_keytrack);    mark(24, 72, 23, 3);
-    scr.printf(78, 23, row_col(25), "Reset:%s", sm.pw_reset ? "ON " : "OFF"); mark(25, 84, 23, 3);
+    scr.printf(52, 23, row_col(24), "Dep: %3d", sm.pw_lfo_dep);       mark(24, 57, 23, 3);
+    scr.printf(65, 23, row_col(25), "KeyTrk:%3d", sm.pw_keytrack);    mark(25, 72, 23, 3);
+    scr.printf(78, 23, row_col(26), "Reset:%s", sm.pw_reset ? "ON " : "OFF"); mark(26, 84, 23, 3);
 
     scr.printtext(52, 26, CCOMMAND, "UP/DN: SELECT  LEFT/RIGHT: ADJUST  SHIFT: FAST");
     scr.printtext(52, 27, CCOMMAND, "SHIFT+F10: BACK TO CLASSIC GT2 TABLES");
@@ -274,29 +276,27 @@ static void draw_smart_panel(Screen& scr, const Song& song, const EditorState& e
 
 static void draw_disk_overlay(Screen& scr, const EditorState& ed, uint8_t cc) {
     // Fully clear interior so nothing from the screen behind bleeds through!
-    for (int row = 7; row <= 26; ++row) {
+    for (int row = 8; row <= 23; ++row) {
         scr.printblankc(22, row, 0x00, 56);
     }
-    scr.draw_box(22, 7, 56, 20, CTITLE);
-    scr.printtext(39, 7, CSMART, " DISK & EXPORT MENU ");
-    const char* items[7] = {
-        "LOAD SONG...     (Windows Explorer)",
+    scr.draw_box(22, 8, 56, 16, CTITLE);
+    scr.printtext(39, 8, CSMART, " DISK & EXPORT MENU ");
+    const char* items[5] = {
+        "LOAD SONG...     (.sht / GT2 .sng)",
         "SAVE SONG AS...  (Windows Explorer)",
-        "LOAD ANTHEM      (draxish_anthem.sht)",
-        "LOAD DRAXISH     (draxish_real.sht)",
         "EXPORT ASM...    (6502 source)",
         "EXPORT SID...    (PSID v2)",
         "EXPORT PRG...    (C64 executable)"
     };
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 5; ++i) {
         uint8_t col = (ed.disk_pos == i) ? CEDIT : CNORMAL;
-        scr.printf(26, 10 + i * 2, col, "  %-48s", items[i]);
+        scr.printf(26, 11 + i * 2, col, "  %-48s", items[i]);
         if (ed.disk_pos == i) {
-            scr.printbg(26, 10 + i * 2, cc, 50);
-            scr.printtext(26, 10 + i * 2, 0x0F | (cc << 4), ">");
+            scr.printbg(26, 11 + i * 2, cc, 50);
+            scr.printtext(26, 11 + i * 2, 0x0F | (cc << 4), ">");
         }
     }
-    scr.printtext(29, 25, CCOMMAND, "UP/DN: SELECT  ENTER: RUN  ESC/F10: CLOSE");
+    scr.printtext(29, 22, CCOMMAND, "UP/DN: SELECT  ENTER: RUN  ESC/F10: CLOSE");
 }
 
 static void draw_help_overlay(Screen& scr) {
@@ -459,7 +459,7 @@ static void draw_ui(Screen& scr, Song& song, Player& player, const AudioEngine& 
     // Right middle: Either Smart Modulator Panel (F10) OR classic GT2 Instr + Tables
     // -------------------------------------------------------------------------
     if (ed.show_smart) {
-        draw_smart_panel(scr, song, ed, cc);
+        draw_smart_panel(scr, song, player, ed, cc);
     } else {
         const Instrument& ins = song.instr[ed.ei_num];
         scr.printf(50, 7, CTITLE, "INSTRUMENT NUM. %02X  %-16s", ed.ei_num, ins.name);
@@ -566,7 +566,10 @@ int main(int argc, char** argv) {
 
     auto song_ptr = std::make_unique<Song>();
     Song& song = *song_ptr;
-    Player::load_demo_song(song);
+    bool loaded_default = Exporter::load_song(song, "songs/song2.sht");
+    if (!loaded_default) {
+        Player::load_demo_song(song);
+    }
 
     auto player_ptr = std::make_unique<Player>();
     Player& player = *player_ptr;
@@ -593,6 +596,13 @@ int main(int argc, char** argv) {
 
     auto ed_ptr = std::make_unique<EditorState>();
     EditorState& ed = *ed_ptr;
+    if (loaded_default) {
+        ed.current_file = "songs\\song2.sht";
+        ed.ep_patt[0] = song.order[0][0][0];
+        ed.ep_patt[1] = song.order[0][1][0];
+        ed.ep_patt[2] = song.order[0][2][0];
+        ed.set_msg("LOADED songs\\song2.sht");
+    }
     auto flt_win = std::make_unique<FilterWindow>();
     bool running = true;
 
@@ -661,8 +671,8 @@ int main(int argc, char** argv) {
                         ed.show_disk = false;
                         continue;
                     }
-                    if (k == SDLK_UP)   { ed.disk_pos = (ed.disk_pos + 6) % 7; continue; }
-                    if (k == SDLK_DOWN) { ed.disk_pos = (ed.disk_pos + 1) % 7; continue; }
+                    if (k == SDLK_UP)   { ed.disk_pos = (ed.disk_pos + 4) % 5; continue; }
+                    if (k == SDLK_DOWN) { ed.disk_pos = (ed.disk_pos + 1) % 5; continue; }
                     if (k == SDLK_RETURN) {
                         auto load_path = [&](const char* path, const char* ok_msg) {
                             bool ok = false;
@@ -673,6 +683,11 @@ int main(int argc, char** argv) {
                                 player.stop();
                                 ok = Exporter::load_song(song, path);
                                 if (ok) {
+                                    std::string low = path;
+                                    for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                                    bool is_gt2 = (low.size() >= 4 && low.compare(low.size() - 4, 4, ".sng") == 0);
+                                    player.set_filter_per_instr(!is_gt2);
+                                    player.set_gt2_mode(is_gt2);
                                     new_sid = song.sid_model;
                                     new_ntsc = (song.ntsc != 0);
                                     new_mult = song.multiplier ? song.multiplier : 1;
@@ -709,16 +724,12 @@ int main(int argc, char** argv) {
                                 } else ed.set_msg("SAVE ERROR");
                             }
                         } else if (ed.disk_pos == 2) {
-                            load_path("songs/draxish_anthem.sht", "LOADED draxish_anthem.sht");
-                        } else if (ed.disk_pos == 3) {
-                            load_path("songs/draxish_real.sht", "LOADED draxish_real.sht");
-                        } else if (ed.disk_pos == 4) {
                             std::string p = Exporter::dialog_save_file("Export 6502 ASM", "Assembly (*.asm)\0*.asm\0All Files (*.*)\0*.*\0", "asm", "song.asm");
                             if (!p.empty()) ed.set_msg(Exporter::export_asm(song, p) ? "EXPORTED ASM" : "EXPORT ASM ERROR");
-                        } else if (ed.disk_pos == 5) {
+                        } else if (ed.disk_pos == 3) {
                             std::string p = Exporter::dialog_save_file("Export PSID v2", "SID File (*.sid)\0*.sid\0All Files (*.*)\0*.*\0", "sid", "song.sid");
                             if (!p.empty()) ed.set_msg(Exporter::export_sid(song, p) ? "EXPORTED SID" : "EXPORT SID ERROR");
-                        } else if (ed.disk_pos == 6) {
+                        } else if (ed.disk_pos == 4) {
                             std::string p = Exporter::dialog_save_file("Export C64 PRG", "C64 PRG (*.prg)\0*.prg\0All Files (*.*)\0*.*\0", "prg", "song.prg");
                             if (!p.empty()) ed.set_msg(Exporter::export_prg(song, p) ? "EXPORTED PRG" : "EXPORT PRG ERROR");
                         }
@@ -753,6 +764,11 @@ int main(int argc, char** argv) {
                             player.stop();
                             ok = Exporter::load_song(song, p);
                             if (ok) {
+                                std::string low = p;
+                                for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                                bool is_gt2 = (low.size() >= 4 && low.compare(low.size() - 4, 4, ".sng") == 0);
+                                player.set_filter_per_instr(!is_gt2);
+                                player.set_gt2_mode(is_gt2);
                                 new_sid = song.sid_model;
                                 new_ntsc = (song.ntsc != 0);
                                 new_mult = song.multiplier ? song.multiplier : 1;
@@ -1121,7 +1137,24 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (k == SDLK_RETURN) {
-                        // Enter jumps directly to the Smart Mods panel for this instrument
+                        // Exact GT2 behavior: Enter on table pointer jumps straight to that table row!
+                        int target_tbl = -1;
+                        uint8_t ptr = 0;
+                        if (ed.ei_pos == 2)      { target_tbl = WTBL; ptr = ins.ptr[WTBL]; }
+                        else if (ed.ei_pos == 3) { target_tbl = PTBL; ptr = ins.ptr[PTBL]; }
+                        else if (ed.ei_pos == 4) { target_tbl = FTBL; ptr = ins.ptr[FTBL]; }
+                        else if (ed.ei_pos == 5) { target_tbl = STBL; ptr = ins.ptr[STBL]; }
+
+                        if (target_tbl >= 0) {
+                            ed.show_smart = false;
+                            ed.mode = EDIT_TABLES;
+                            ed.et_num = target_tbl;
+                            ed.et_pos = (ptr > 0) ? std::clamp((int)ptr - 1, 0, MAX_TABLELEN - 1) : 0;
+                            ed.et_col = 0;
+                            clamp_table_view(ed);
+                            continue;
+                        }
+                        // On other instrument fields, Enter opens Smart Mods panel
                         ed.show_smart = true;
                         ed.mode = EDIT_SMART;
                         ed.set_msg("SMART MODS (SHIFT+F10 TO RETURN)");
@@ -1181,10 +1214,17 @@ int main(int argc, char** argv) {
                         ed.et_col = (ed.et_col + 1) & 3;
                     }
                 } else if (ed.mode == EDIT_SMART) {
-                    if (k == SDLK_UP)   ed.sm_pos = (ed.sm_pos + 25) % 26;
-                    if (k == SDLK_DOWN) ed.sm_pos = (ed.sm_pos + 1) % 26;
-                    if (k == SDLK_LEFT)  adjust_smart_field(song.instr[ed.ei_num].smart, ed.sm_pos, shift ? -4 : -1);
-                    if (k == SDLK_RIGHT) adjust_smart_field(song.instr[ed.ei_num].smart, ed.sm_pos, shift ?  4 :  1);
+                    if (k == SDLK_UP)   ed.sm_pos = (ed.sm_pos + 27) % 28;
+                    if (k == SDLK_DOWN) ed.sm_pos = (ed.sm_pos + 1) % 28;
+                    if (k == SDLK_LEFT || k == SDLK_RIGHT) {
+                        if (ed.sm_pos == 27) {
+                            player.set_filter_per_instr(!player.filter_per_instr());
+                            ed.set_msg(player.filter_per_instr() ? "FILTER PER INSTRUMENT: YES" : "FILTER PER INSTRUMENT: NO (GT2)");
+                        } else {
+                            int d = (k == SDLK_LEFT) ? (shift ? -4 : -1) : (shift ? 4 : 1);
+                            adjust_smart_field(song.instr[ed.ei_num].smart, ed.sm_pos, d);
+                        }
+                    }
                     if (k == SDLK_PAGEUP)   ed.ei_num = std::max(1, ed.ei_num - 1);
                     if (k == SDLK_PAGEDOWN) ed.ei_num = std::min(MAX_INSTR - 1, ed.ei_num + 1);
                 } else if (ed.mode == EDIT_NAMES) {
