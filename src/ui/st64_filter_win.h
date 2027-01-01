@@ -33,6 +33,8 @@ private:
     int  find_node_at(int mx, int my) const;
     float y_to_val(int my, int ty, int th) const;
     int   val_to_y(float val, int ty, int th) const;
+    float x_to_t(int mx, int tx, int tw) const;
+    int   t_to_x(float t, int tx, int tw) const;
     float x_to_freq(int mx, int gx, int gw) const;
     int   freq_to_x(float f, int gx, int gw) const;
 
@@ -56,15 +58,17 @@ private:
     int  menu_y_      = 0;
 
     // Stable editor-owned UI state (never jumps around during playback!)
-    uint8_t edit_res_   = 6;
-    uint8_t edit_route_ = 0x01; // bit 0=CH1, 1=CH2, 2=CH3
+    uint8_t edit_res_    = 6;
+    uint8_t edit_route_  = 0x01; // bit 0=CH1, 1=CH2, 2=CH3
+    int     sel_node_    = 0;    // selected node for stable top-graph preview
+    int     total_ticks_ = 32;   // tick span shown on X axis
 
     static constexpr int W = 620;
     static constexpr int H = 500; // Tall editor for high-precision filter control!
 
-    // Layout rects
-    static constexpr int GX = 20, GY = 36,  GW = W - 40, GH = 132; // Response curve
-    static constexpr int TX = 20, TY = 184, TW = W - 40, TH = 264; // 2x taller Serum-2 breakpoint editor!
+    // Layout rects (left/bottom margins leave room for hex cutoff & tick axis labels)
+    static constexpr int GX = 42, GY = 36,  GW = W - 62, GH = 128; // Response curve
+    static constexpr int TX = 42, TY = 180, TW = W - 62, TH = 256; // Tall Serum-2 breakpoint editor
 };
 
 } // namespace st64
