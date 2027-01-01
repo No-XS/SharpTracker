@@ -118,6 +118,7 @@ struct SmartInstr {
     uint8_t hr_sr      = 0x00;    // SR value during hard-restart
     uint8_t hr_wave    = 0x40;    // pre-trigger gate-OFF wave for 41HR/TAKI ($40 forces 0->1 edge!)
     uint8_t gate_len   = 0;       // TDT-style auto gate-off length in ticks (0=off, 1..255=exact ticks)
+    uint8_t wtbl_mult  = 1;       // Per-instrument WTBL/drum speed: 1=1x, 2=2x (100Hz), 4=4x (200Hz)!
 
     // Smart Filter
     uint8_t flt_mode     = 0;     // 0=off, 1=LP, 2=BP, 3=LP+BP, 4=HP, 5=LP+HP(notch), 6=BP+HP, 7=ALL
