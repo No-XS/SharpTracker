@@ -47,6 +47,7 @@ private:
 
     double cycles_per_tick_   = 0.0;
     double cycles_until_tick_ = 0.0;
+    int    sub_slice_         = 0; // 0 = full tick, 1..3 = intra-tick drum/WTBL oversampling slices
 
     std::mutex mutex_;
     int16_t scope_[SCOPE_SIZE] = {};
